@@ -119,15 +119,22 @@ public class MilestoneStateMachineConfig extends EnumStateMachineConfigurerAdapt
                 .and()
                 .withExternal()
                 .source(MilestoneStatus.SUBMITTED).target(MilestoneStatus.APPROVED)
-                .event(milestoneEvent.WORK_APPROVED)
-                //Awaiting Payment -> Cancelled (Work Cancelled)
-                .and()
-                .withExternal()
-                .source(MilestoneStatus.AWAITING_PAYMENT).target(MilestoneStatus.CANCELLED)
-                .event(milestoneEvent.CANCEL_MILESTONE);
+                .event(milestoneEvent.WORK_APPROVED);
 
         // GUARDED STATE TRANSITIONS
         transitions
+                //Locked -> Cancelled (Cancel Milestone), only while no money has been taken
+                .withExternal()
+                .source(MilestoneStatus.LOCKED).target(MilestoneStatus.CANCELLED)
+                .event(milestoneEvent.CANCEL_MILESTONE)
+                .guard(cancelMilestoneGuard())
+                //Awaiting Payment -> Cancelled (Cancel Milestone), only while no money has been taken
+                .and()
+                .withExternal()
+                .source(MilestoneStatus.AWAITING_PAYMENT).target(MilestoneStatus.CANCELLED)
+                .event(milestoneEvent.CANCEL_MILESTONE)
+                .guard(cancelMilestoneGuard())
+                .and()
                 //Locked -> Awaiting Payment (Unlock), only once every earlier milestone is finished
                 .withExternal()
                 .source(MilestoneStatus.LOCKED).target(MilestoneStatus.AWAITING_PAYMENT)
@@ -290,6 +297,48 @@ public class MilestoneStateMachineConfig extends EnumStateMachineConfigurerAdapt
 
     /** Server clock. A field so a test can swap it with ReflectionTestUtils. */
     Clock clock = Clock.systemUTC();
+
+    /**
+     * CANCEL_MILESTONE (LOCKED or AWAITING_PAYMENT -> CANCELLED).
+     * Passes only when both are true:
+     *  1. the actor is the client or the freelancer on this job, or an ADMIN (read from the user
+     *     row, never a role header), and
+     *  2. no money has reached this milestone: its payment request, if any, is not PROCESSING
+     *     (checkout in flight), PAID or REFUNDED. Money that has arrived is settled through a
+     *     dispute, not a cancel.
+     */
+    @Bean
+    public Guard<MilestoneStatus, milestoneEvent> cancelMilestoneGuard() {
+        return context -> failClosed("cancelMilestoneGuard", () -> {
+            UUID milestoneId = context.getMessageHeaders().get(milestoneIdName, UUID.class);
+            if (milestoneId == null) return false;
+
+            Milestones milestone = milestoneRepository.findById(milestoneId).orElse(null);
+            if (milestone == null || milestone.getJob() == null) return false;
+
+            return (isPartyOnJob(context, milestone) || isAdmin(context)) && !hasMoneyArrived(milestone);
+        });
+    }
+
+    private static final Set<PaymentRequestStatus> MONEY_ARRIVED_STATES =
+            EnumSet.of(PaymentRequestStatus.PROCESSING, PaymentRequestStatus.PAID, PaymentRequestStatus.REFUNDED);
+
+    private boolean hasMoneyArrived(Milestones milestone) {
+        return paymentRequestRepository.findByMilestone(milestone)
+                .map(request -> MONEY_ARRIVED_STATES.contains(request.getStatus()))
+                .orElse(false);
+    }
+
+    /** True when the logged-in actor is the client or the freelancer on this milestone's job. */
+    private boolean isPartyOnJob(StateContext<MilestoneStatus, milestoneEvent> context, Milestones milestone) {
+        UUID actorId = context.getMessageHeaders().get(GuardHeaders.ACTOR_ID, UUID.class);
+        if (actorId == null || userRepository.findById(actorId).isEmpty()) return false;
+
+        Users client = milestone.getJob().getClient();
+        Users freelancer = milestone.getJob().getFreelancer();
+        return (client != null && actorId.equals(client.getId()))
+                || (freelancer != null && actorId.equals(freelancer.getId()));
+    }
 
     private boolean isPaymentRequestPaid(UUID milestoneId) {
         return paymentRequestRepository.findByMilestoneIdAndStatus(milestoneId, PaymentRequestStatus.PAID).isPresent();

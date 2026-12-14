@@ -100,7 +100,6 @@ public class DashboardService {
                 case LOCKED -> "JOB_CREATED";
                 // Map all dispute and cancelled states to a generic update to avoid breaking the UI
                 case  DISPUTED_NEGOTIATION, DISPUTE_ARBITRATION , DISPUTE_RESOLVED, CANCELLED -> "UPDATE";
-                default -> "UPDATE";
             };
 
             String clientName = m.getJob().getClient().getFirstName() + " " + m.getJob().getClient().getLastName();

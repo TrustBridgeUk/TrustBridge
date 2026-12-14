@@ -2,6 +2,7 @@ package com.trustbridge.Features.Jobs.StateMachine;
 
 import com.trustbridge.Domain.Entities.Jobs;
 import com.trustbridge.Domain.Entities.Milestones;
+import com.trustbridge.Domain.Entities.Users;
 import com.trustbridge.Domain.Enums.JobEvent.*;
 import com.trustbridge.Domain.Enums.JobStatus.*;
 import com.trustbridge.Domain.Enums.MilestoneStatus;
@@ -10,6 +11,7 @@ import com.trustbridge.Domain.Repositories.JobRepository;
 import com.trustbridge.Domain.Repositories.MilestoneRepository;
 import com.trustbridge.Domain.Repositories.PaymentRequestRepository;
 import com.trustbridge.Features.Jobs.Events.UnlockNextMilestoneEvent;
+import com.trustbridge.Security.Actor.GuardHeaders;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.ApplicationEventPublisher;
@@ -26,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 
@@ -73,59 +76,79 @@ public class JobStateMachineConfig extends EnumStateMachineConfigurerAdapter<job
                 .withExternal()
                 .source(jobStatus.DRAFT).target(jobStatus.PENDING_ACCEPTANCE)
                 .event(jobEvent.PUBLISH_OFFER)
-                // Draft -> Cancelled unsure if this should   actually exist
-                .and()
-                .withExternal()
-                .source(jobStatus.DRAFT).target(jobStatus.CANCELLED)
-                .event(jobEvent.CANCEL_JOB)
-                // Pending Acceptance -> Cancelled (Client Cancels)
-                .and()
-                .withExternal()
-                .source(jobStatus.PENDING_ACCEPTANCE).target(jobStatus.CANCELLED)
-                .event(jobEvent.CANCEL_JOB)
-                // Draft -> Submitted (Job Submission)
+                // Submitted -> In Progress (Submission Revoked)
                 .and()
                 .withExternal()
                 .source(jobStatus.SUBMITTED).target(jobStatus.IN_PROGRESS)
                 .event(jobEvent.SUBMISSION_REVOKED);
 
         // GUARDED STATE TRANSITIONS
+        //
+        // Cancelling: allowed only before any money is held (DRAFT, PENDING_ACCEPTANCE,
+        // AWAITING_PAYMENT). From IN_PROGRESS onward there is no CANCEL_JOB transition: money in
+        // escrow is settled through a dispute, and the rest needs both parties to agree.
         transitions
+                // Draft -> Cancelled (Cancel Job)
+                .withExternal()
+                .source(jobStatus.DRAFT).target(jobStatus.CANCELLED)
+                .event(jobEvent.CANCEL_JOB)
+                .guard(cancelJobGuard())
+                // Pending Acceptance -> Cancelled (Cancel Job)
+                .and()
+                .withExternal()
+                .source(jobStatus.PENDING_ACCEPTANCE).target(jobStatus.CANCELLED)
+                .event(jobEvent.CANCEL_JOB)
+                .guard(cancelJobGuard())
+                // Awaiting Payment -> Cancelled (Cancel Job), only while the first payment has not arrived
+                .and()
+                .withExternal()
+                .source(jobStatus.AWAITING_PAYMENT).target(jobStatus.CANCELLED)
+                .event(jobEvent.CANCEL_JOB)
+                .guard(cancelJobGuard())
+                // Pending Acceptance -> Awaiting Payment (Client Accepts Offer)
+                .and()
                 .withExternal()
                 .source(jobStatus.PENDING_ACCEPTANCE).target(jobStatus.AWAITING_PAYMENT)
                 .event(jobEvent.ACCEPT_OFFER)
                 .guard(isClientApprovingGuard())
                 .action(triggerFirstMilestoneAction())
+                // Awaiting Payment -> In Progress (First Milestone Funded)
                 .and()
                 .withExternal()
                 .source(jobStatus.AWAITING_PAYMENT).target(jobStatus.IN_PROGRESS)
                 .event(jobEvent.FUNDS_DEPOSITED)
                 .guard(firstMilestonePaidGuard())
+                // In Progress -> Submitted (All Milestones Completed)
                 .and()
                 .withExternal()
                 .source(jobStatus.IN_PROGRESS).target(jobStatus.SUBMITTED)
                 .event(jobEvent.ALL_MILESTONES_COMPLETED)
                 .guard(allMilestonesCompleted())
+                // Submitted -> Approved (Job Approved)
                 .and()
                 .withExternal()
                 .source(jobStatus.SUBMITTED).target(jobStatus.APPROVED)
                 .event(jobEvent.JOB_APPROVED)
                 .guard(jobApprovedGuard())
+                // Approved -> Paid Out (Release Payment)
                 .and()
                 .withExternal()
                 .source(jobStatus.APPROVED).target(jobStatus.PAID_OUT)
                 .event(jobEvent.RELEASE_PAYMENT)
                 .guard(jobReleasedGuard())
+                // Submitted -> Disputed (Raise Dispute)
                 .and()
                 .withExternal()
                 .source(jobStatus.SUBMITTED).target(jobStatus.DISPUTED)
                 .event(jobEvent.RAISE_DISPUTE)
                 .guard(jobDisputedGuard())
+                // In Progress -> Disputed (Raise Dispute)
                 .and()
                 .withExternal()
-                .source(jobStatus.IN_PROGRESS).target(jobStatus.DISPUTED) // <--- Add this block!
+                .source(jobStatus.IN_PROGRESS).target(jobStatus.DISPUTED)
                 .event(jobEvent.RAISE_DISPUTE)
                 .guard(jobDisputedGuard())
+                // Disputed -> In Progress (Resolve Dispute)
                 .and()
                 .withExternal()
                 .source(jobStatus.DISPUTED).target(jobStatus.IN_PROGRESS)
@@ -287,6 +310,47 @@ public class JobStateMachineConfig extends EnumStateMachineConfigurerAdapter<job
             UUID jobId = context.getMessageHeaders().get("jobId", UUID.class);
             return jobId != null && !milestoneRepository.findAllByJobId(jobId).isEmpty() && !hasMilestoneInDispute(jobId);
         });
+    }
+
+    /**
+     * CANCEL_JOB (DRAFT, PENDING_ACCEPTANCE or AWAITING_PAYMENT -> CANCELLED).
+     * Passes only when both are true:
+     *  1. the actor (from the authenticated request) is the client or the freelancer on the job, and
+     *  2. no money is held: every milestone is still LOCKED, AWAITING_PAYMENT or CANCELLED, and no
+     *     milestone's payment request is PROCESSING (checkout in flight), PAID or REFUNDED.
+     */
+    @Bean
+    public Guard<jobStatus, jobEvent> cancelJobGuard() {
+        return context -> failClosed("cancelJobGuard", () -> {
+            UUID jobId = context.getMessageHeaders().get("jobId", UUID.class);
+            UUID actorId = context.getMessageHeaders().get(GuardHeaders.ACTOR_ID, UUID.class);
+            if (jobId == null || actorId == null) return false;
+
+            Jobs job = jobRepository.findById(jobId).orElse(null);
+            if (job == null || !isPartyOnJob(job, actorId)) return false;
+
+            return milestoneRepository.findAllByJobId(jobId).stream().allMatch(this::holdsNoMoney);
+        });
+    }
+
+    private static final Set<MilestoneStatus> UNFUNDED_MILESTONE_STATES =
+            EnumSet.of(MilestoneStatus.LOCKED, MilestoneStatus.AWAITING_PAYMENT, MilestoneStatus.CANCELLED);
+
+    private static final Set<PaymentRequestStatus> MONEY_ARRIVED_STATES =
+            EnumSet.of(PaymentRequestStatus.PROCESSING, PaymentRequestStatus.PAID, PaymentRequestStatus.REFUNDED);
+
+    private boolean holdsNoMoney(Milestones milestone) {
+        if (!UNFUNDED_MILESTONE_STATES.contains(milestone.getStatus())) return false;
+        return paymentRequestRepository.findByMilestone(milestone)
+                .map(request -> !MONEY_ARRIVED_STATES.contains(request.getStatus()))
+                .orElse(true);
+    }
+
+    private static boolean isPartyOnJob(Jobs job, UUID actorId) {
+        Users client = job.getClient();
+        Users freelancer = job.getFreelancer();
+        return (client != null && actorId.equals(client.getId()))
+                || (freelancer != null && actorId.equals(freelancer.getId()));
     }
 
     private static final List<MilestoneStatus> DISPUTE_STATES =

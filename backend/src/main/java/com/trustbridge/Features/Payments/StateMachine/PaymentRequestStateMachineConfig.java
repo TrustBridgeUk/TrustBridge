@@ -135,7 +135,11 @@ public class PaymentRequestStateMachineConfig extends EnumStateMachineConfigurer
                 request -> request.getExpiresAt() != null && isExpired(request));
     }
 
-    /** CANCEL_REQUEST (PENDING -> CANCELLED): the actor is the client on the job, or an ADMIN. */
+    /**
+     * CANCEL_REQUEST (PENDING -> CANCELLED): the actor is the client or the freelancer on the job,
+     * or an ADMIN. Either party may cancel a job or milestone before money arrives, and that
+     * closes its pending payment request.
+     */
     @Bean
     public Guard<PaymentRequestStatus, PaymentRequestEvent> isPaymentCancelledGuard() {
         return context -> check("isPaymentCancelledGuard", context, request -> {
@@ -144,7 +148,9 @@ public class PaymentRequestStateMachineConfig extends EnumStateMachineConfigurer
             if (actor.getUserRole() == UserRole.role.ADMIN) return true;
 
             Users client = request.getMilestone().getJob().getClient();
-            return client != null && actor.getId().equals(client.getId());
+            Users freelancer = request.getMilestone().getJob().getFreelancer();
+            return (client != null && actor.getId().equals(client.getId()))
+                    || (freelancer != null && actor.getId().equals(freelancer.getId()));
         });
     }
 
