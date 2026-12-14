@@ -6,10 +6,13 @@ import com.trustbridge.Domain.Entities.Users;
 import com.trustbridge.Domain.Enums.UserRole.role;
 import com.trustbridge.Domain.Repositories.JobRepository;
 import com.trustbridge.Features.Jobs.Dto.JobCreationDto;
+import com.trustbridge.Features.Jobs.Service.JobCancellationService;
 import com.trustbridge.Features.Jobs.Service.JobService;
+import com.trustbridge.Security.Actor.CurrentActorResolver;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 import java.security.Principal;
@@ -24,6 +27,8 @@ public class JobApiController {
 
     private final JobRepository jobRepository;
     private final JobService jobService;
+    private final JobCancellationService jobCancellationService;
+    private final CurrentActorResolver currentActorResolver;
 
     /**
      * Creates a new job based on the provided details and associates it with the authenticated user.
@@ -74,38 +79,18 @@ public class JobApiController {
     }
 
     /**
-     * Changes the status of a job to "Cancelled" based on the provided job ID.
+     * Cancels a job on behalf of the logged-in user, through the job state machine.
+     * Allowed for the client or the freelancer on the job while no money is held (DRAFT,
+     * PENDING_ACCEPTANCE, AWAITING_PAYMENT). Unstarted milestones are cancelled and their pending
+     * payment requests closed. Refused (409) once money is held or for anyone not on the job.
      *
-     * @param jobId the unique identifier of the job to be cancelled
-     * @return a response entity containing a success message indicating the job has been cancelled
+     * @param jobId the job to cancel
+     * @param authentication the logged-in user; the actor is resolved from it, never the request body
      */
-    @PostMapping("/status/cancelled/{jobId}")
-    public ResponseEntity<?> ChangeStatusToCancelled(@PathVariable String jobId) {
-        jobService.jobStatusToCancelled(UUID.fromString(jobId));
-        return ResponseEntity.ok("Job cancelled successfully!");
-    }
-
-    /**
-     * Changes the status of a job to "Pending Acceptance" based on the provided job ID.
-     *
-     * @param jobId the unique identifier of the job whose status is to be changed to pending
-     * @return a response entity containing a success message indicating the job status has been updated successfully
-     */
-    @PostMapping("/status/pending/{jobId}")
-    public ResponseEntity<?> ChangeStatusToPending(@PathVariable String jobId) {
-        jobService.jobStatusToPendingAccepted(UUID.fromString(jobId));
-        return ResponseEntity.ok("Job pending successfully!");
-    }
-
-    /**
-     * Changes the status of a job to "Active" based on the provided job ID.
-     *
-     * @param jobId the unique identifier of the job whose status is to be changed to active
-     * @return a response entity containing a success message indicating the job's status has been updated successfully
-     */
-    @PostMapping("/status/Active/{jobId}")
-    public ResponseEntity<?> ChangeStatusToActive(@PathVariable String jobId) {
-        jobService.jobStatusToActive(UUID.fromString(jobId));
-        return ResponseEntity.ok("Job active successfully!");
+    @PostMapping("/{jobId}/cancel")
+    public ResponseEntity<String> cancelJob(@PathVariable UUID jobId, Authentication authentication) {
+        UUID actorId = currentActorResolver.requireActorId(authentication);
+        jobCancellationService.cancelJob(jobId, actorId);
+        return ResponseEntity.ok("Job cancelled.");
     }
 }

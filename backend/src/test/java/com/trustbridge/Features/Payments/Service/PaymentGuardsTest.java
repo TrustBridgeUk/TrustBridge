@@ -176,12 +176,12 @@ class PaymentGuardsTest {
         assertMovedTo(id, PaymentRequestStatus.FAILED, () -> service.paymentFailed(id));
     }
 
-    // CANCEL_REQUEST (PENDING -> CANCELLED): client on the job, or admin
+    // CANCEL_REQUEST (PENDING -> CANCELLED): client or freelancer on the job, or admin (TRB-37)
 
     @Test
-    void cancel_byFreelancer_isBlocked() {
+    void cancel_byFreelancerOnTheJob_isAllowed() {
         UUID id = requestIn(PaymentRequestStatus.PENDING);
-        assertBlocked(id, () -> service.cancelPayment(id, freelancer.getId()));
+        assertMovedTo(id, PaymentRequestStatus.CANCELLED, () -> service.cancelPayment(id, freelancer.getId()));
     }
 
     @Test

@@ -4,7 +4,16 @@ import com.tngtech.archunit.core.importer.ImportOption;
 import com.tngtech.archunit.junit.AnalyzeClasses;
 import com.tngtech.archunit.junit.ArchTest;
 import com.tngtech.archunit.lang.ArchRule;
+import com.trustbridge.Domain.Entities.Dispute;
+import com.trustbridge.Domain.Entities.Jobs;
+import com.trustbridge.Domain.Entities.Milestones;
+import com.trustbridge.Domain.Entities.PaymentRequest;
+import com.trustbridge.Domain.Enums.DisputeState;
+import com.trustbridge.Domain.Enums.JobStatus;
+import com.trustbridge.Domain.Enums.MilestoneStatus;
+import com.trustbridge.Domain.Enums.PaymentRequestStatus;
 
+import static com.tngtech.archunit.lang.syntax.ArchRuleDefinition.noClasses;
 import static com.tngtech.archunit.library.Architectures.layeredArchitecture;
 import static com.tngtech.archunit.library.GeneralCodingRules.NO_CLASSES_SHOULD_THROW_GENERIC_EXCEPTIONS;
 import static com.tngtech.archunit.library.GeneralCodingRules.NO_CLASSES_SHOULD_USE_JAVA_UTIL_LOGGING;
@@ -66,5 +75,22 @@ public class ArchitectureTest {
     // Use SLF4J (standard), not java.util.logging (old/weird).
     @ArchTest
     static final ArchRule use_correct_logger = NO_CLASSES_SHOULD_USE_JAVA_UTIL_LOGGING;
+
+    // -----------------------------------------------------------
+    // RULE: EVERY STATUS CHANGE GOES THROUGH ITS STATE MACHINE (TRB-37)
+    // -----------------------------------------------------------
+    // Only a state machine interceptor may write a status, so a change can never skip its
+    // guards and actions. Services fire events instead (JobStateService, MilestoneStateService,
+    // PaymentStateService, DisputeStateService). Setting the starting status with the builder
+    // when an entity is created is not a status change and is allowed.
+    @ArchTest
+    static final ArchRule status_changes_only_in_state_machine_interceptors = noClasses()
+            .that().resideOutsideOfPackage("..StateMachine.Interceptors..")
+            .should().callMethod(Jobs.class, "setStatus", JobStatus.jobStatus.class)
+            .orShould().callMethod(Milestones.class, "setStatus", MilestoneStatus.class)
+            .orShould().callMethod(PaymentRequest.class, "setStatus", PaymentRequestStatus.class)
+            .orShould().callMethod(PaymentRequest.class, "transitionToState", PaymentRequestStatus.class)
+            .orShould().callMethod(Dispute.class, "setState", DisputeState.class)
+            .because("status changes must go through the state machine so guards, actions and audit run");
 
 }

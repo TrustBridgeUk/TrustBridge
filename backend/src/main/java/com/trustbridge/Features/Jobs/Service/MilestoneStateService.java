@@ -202,8 +202,8 @@ public class MilestoneStateService {
      *
      * @param milestoneId The unique identifier of the milestone to be canceled.
      */
-    public void cancelMilestone(UUID milestoneId) {
-        fireEvent(milestoneId, milestoneEvent.CANCEL_MILESTONE, Map.of());
+    public void cancelMilestone(UUID milestoneId, UUID actorId) {
+        fireEvent(milestoneId, milestoneEvent.CANCEL_MILESTONE, identityHeader(GuardHeaders.ACTOR_ID, actorId));
     }
 
     /**

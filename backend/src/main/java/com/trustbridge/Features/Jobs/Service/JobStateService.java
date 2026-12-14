@@ -8,6 +8,7 @@ import com.trustbridge.Domain.Enums.JobStatus.*;
 import com.trustbridge.Domain.Enums.JobEvent.*;
 import com.trustbridge.Domain.Repositories.MilestoneRepository;
 import com.trustbridge.Features.Jobs.StateMachine.Interceptors.JobStateChangeInterceptor;
+import com.trustbridge.Security.Actor.GuardHeaders;
 import jakarta.transaction.Transactional;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -110,22 +111,14 @@ public class JobStateService {
     }
 
     /**
-     * Transitions the state of a job identified by its UUID from "Draft" to "Cancelled".
+     * Cancels a job (DRAFT, PENDING_ACCEPTANCE or AWAITING_PAYMENT -> CANCELLED). The CANCEL_JOB
+     * guard checks the actor is on the job and that no money is held. Throws if refused.
+     * Use JobCancellationService, which also closes the job's milestones and payment requests.
      *
-     * @param jobId the unique identifier of the job to be transitioned to the "Cancelled" state
+     * @param actorId from CurrentActorResolver, i.e. the authenticated request
      */
-    public void draftToCancelled(UUID jobId) {
-        fireEvent(jobId, jobEvent.CANCEL_JOB, null);
-    }
-
-    /**
-     * Transitions a job from a pending state to a cancelled state.
-     * This method triggers an event to notify the system of the job cancellation.
-     *
-     * @param jobId the unique identifier of the job to be transitioned to the cancelled state
-     */
-    public void pendingToCancelled(UUID jobId) {
-        fireEvent(jobId, jobEvent.CANCEL_JOB, null);
+    public void cancelJob(UUID jobId, UUID actorId) {
+        fireEvent(jobId, jobEvent.CANCEL_JOB, actorId == null ? null : Map.of(GuardHeaders.ACTOR_ID, actorId));
     }
 
     /**
