@@ -397,6 +397,65 @@ class MilestoneMoneyGuardsTest {
     }
 
     // ------------------------------------------------------------------
+    // CANCEL_MILESTONE  (LOCKED or AWAITING_PAYMENT -> CANCELLED): either party, no money arrived
+    // ------------------------------------------------------------------
+
+    @ParameterizedTest
+    @EnumSource(value = MilestoneStatus.class, names = {"LOCKED", "AWAITING_PAYMENT"})
+    void cancelMilestone_byClient_isAllowed(MilestoneStatus from) {
+        assertAllowed(send(from, milestoneEvent.CANCEL_MILESTONE, Map.of(ACTOR_ID, client.getId())));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = MilestoneStatus.class, names = {"LOCKED", "AWAITING_PAYMENT"})
+    void cancelMilestone_byFreelancer_isAllowed(MilestoneStatus from) {
+        assertAllowed(send(from, milestoneEvent.CANCEL_MILESTONE, Map.of(ACTOR_ID, freelancer.getId())));
+    }
+
+    @Test
+    void cancelMilestone_byAdmin_isAllowed() {
+        assertAllowed(send(MilestoneStatus.AWAITING_PAYMENT, milestoneEvent.CANCEL_MILESTONE, Map.of(ACTOR_ID, admin.getId())));
+    }
+
+    @Test
+    void cancelMilestone_byStranger_isBlocked() {
+        assertBlocked(send(MilestoneStatus.AWAITING_PAYMENT, milestoneEvent.CANCEL_MILESTONE, Map.of(ACTOR_ID, stranger.getId())));
+    }
+
+    @Test
+    void cancelMilestone_byUnknownActor_isBlocked() {
+        assertBlocked(send(MilestoneStatus.AWAITING_PAYMENT, milestoneEvent.CANCEL_MILESTONE, Map.of(ACTOR_ID, UUID.randomUUID())));
+    }
+
+    @Test
+    void cancelMilestone_withNoActor_isBlocked() {
+        assertBlocked(send(MilestoneStatus.AWAITING_PAYMENT, milestoneEvent.CANCEL_MILESTONE, Map.of()));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PaymentRequestStatus.class, names = {"PROCESSING", "PAID", "REFUNDED"})
+    void cancelMilestone_isBlocked_onceMoneyHasArrived(PaymentRequestStatus payment) {
+        givenPaymentRequest(payment);
+
+        assertBlocked(send(MilestoneStatus.AWAITING_PAYMENT, milestoneEvent.CANCEL_MILESTONE, Map.of(ACTOR_ID, client.getId())));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PaymentRequestStatus.class, names = {"PENDING", "FAILED", "EXPIRED", "CANCELLED"})
+    void cancelMilestone_isAllowed_whilePaymentHasNotArrived(PaymentRequestStatus payment) {
+        givenPaymentRequest(payment);
+
+        assertAllowed(send(MilestoneStatus.AWAITING_PAYMENT, milestoneEvent.CANCEL_MILESTONE, Map.of(ACTOR_ID, client.getId())));
+    }
+
+    /** Once work has started there is no CANCEL_MILESTONE transition. */
+    @ParameterizedTest
+    @EnumSource(value = MilestoneStatus.class, names = {"IN_PROGRESS", "SUBMITTED", "APPROVED", "PAID_OUT", "DISPUTED_NEGOTIATION"})
+    void cancelMilestone_isNotPossible_onceWorkHasStarted(MilestoneStatus from) {
+        assertBlocked(send(from, milestoneEvent.CANCEL_MILESTONE, Map.of(ACTOR_ID, client.getId())));
+    }
+
+    // ------------------------------------------------------------------
     // RAISE_DISPUTE  (SUBMITTED -> DISPUTED_NEGOTIATION)
     // ------------------------------------------------------------------
 

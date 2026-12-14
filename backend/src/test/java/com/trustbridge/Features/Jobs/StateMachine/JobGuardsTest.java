@@ -3,6 +3,8 @@ package com.trustbridge.Features.Jobs.StateMachine;
 import com.trustbridge.Domain.Entities.Jobs;
 import com.trustbridge.Domain.Entities.Milestones;
 import com.trustbridge.Domain.Entities.PaymentRequest;
+import com.trustbridge.Domain.Entities.Users;
+import com.trustbridge.Domain.Enums.UserRole;
 import com.trustbridge.Domain.Enums.JobEvent.jobEvent;
 import com.trustbridge.Domain.Enums.JobStatus.jobStatus;
 import com.trustbridge.Domain.Enums.MilestoneStatus;
@@ -13,6 +15,8 @@ import com.trustbridge.Domain.Repositories.PaymentRequestRepository;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.springframework.context.annotation.AnnotationConfigApplicationContext;
 import org.springframework.messaging.support.MessageBuilder;
 import org.springframework.statemachine.StateMachine;
@@ -23,6 +27,7 @@ import reactor.core.publisher.Mono;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -53,11 +58,20 @@ class JobGuardsTest {
     private Jobs job;
     private final List<Milestones> milestones = new ArrayList<>();
     private PaymentRequestStatus firstMilestonePayment; // null = no payment request
+    /** Payment request status per milestone, for the cancel guard. Absent = no payment request. */
+    private final Map<UUID, PaymentRequestStatus> paymentByMilestone = new HashMap<>();
+
+    private final Users client = user(UserRole.role.CLIENT);
+    private final Users freelancer = user(UserRole.role.FREELANCER);
+    private final Users stranger = user(UserRole.role.CLIENT);
 
     @BeforeEach
     @SuppressWarnings("unchecked")
     void setUp() {
+        paymentByMilestone.clear();
         job = Jobs.builder()
+                .client(client)
+                .freelancer(freelancer)
                 .title("Website build")
                 .description("Build a website")
                 .currency("GBP")
@@ -89,6 +103,10 @@ class JobGuardsTest {
                     if (!isFirst || firstMilestonePayment != inv.getArgument(1)) return Optional.empty();
                     return Optional.of(PaymentRequest.builder().status(firstMilestonePayment).build());
                 });
+        when(paymentRequestRepository.findByMilestone(any(Milestones.class))).thenAnswer(inv -> {
+            PaymentRequestStatus status = paymentByMilestone.get(inv.<Milestones>getArgument(0).getId());
+            return status == null ? Optional.empty() : Optional.of(PaymentRequest.builder().status(status).build());
+        });
 
         context = new AnnotationConfigApplicationContext();
         context.registerBean(JobRepository.class, () -> jobRepository);
@@ -103,6 +121,73 @@ class JobGuardsTest {
     @AfterEach
     void tearDown() {
         context.close();
+    }
+
+    // CANCEL_JOB (DRAFT, PENDING_ACCEPTANCE, AWAITING_PAYMENT -> CANCELLED): either party, no money held
+
+    @ParameterizedTest
+    @EnumSource(value = jobStatus.class, names = {"DRAFT", "PENDING_ACCEPTANCE", "AWAITING_PAYMENT"})
+    void cancel_byClient_isAllowed_beforeMoneyIsHeld(jobStatus from) {
+        givenMilestone(MilestoneStatus.LOCKED);
+
+        assertAllowed(send(from, jobEvent.CANCEL_JOB, Map.of("actorId", client.getId())));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = jobStatus.class, names = {"DRAFT", "PENDING_ACCEPTANCE", "AWAITING_PAYMENT"})
+    void cancel_byFreelancer_isAllowed_beforeMoneyIsHeld(jobStatus from) {
+        givenMilestone(MilestoneStatus.LOCKED);
+
+        assertAllowed(send(from, jobEvent.CANCEL_JOB, Map.of("actorId", freelancer.getId())));
+    }
+
+    @Test
+    void cancel_draftWithNoClientYet_isAllowedForTheFreelancer() {
+        job.setClient(null);
+
+        assertAllowed(send(jobStatus.DRAFT, jobEvent.CANCEL_JOB, Map.of("actorId", freelancer.getId())));
+    }
+
+    @Test
+    void cancel_byStranger_isBlocked() {
+        assertBlocked(send(jobStatus.PENDING_ACCEPTANCE, jobEvent.CANCEL_JOB, Map.of("actorId", stranger.getId())));
+    }
+
+    @Test
+    void cancel_withNoActor_isBlocked() {
+        assertBlocked(send(jobStatus.PENDING_ACCEPTANCE, jobEvent.CANCEL_JOB, Map.of()));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PaymentRequestStatus.class, names = {"PROCESSING", "PAID", "REFUNDED"})
+    void cancel_awaitingPayment_isBlocked_onceMoneyHasArrived(PaymentRequestStatus payment) {
+        Milestones first = givenMilestone(MilestoneStatus.AWAITING_PAYMENT);
+        paymentByMilestone.put(first.getId(), payment);
+
+        assertBlocked(send(jobStatus.AWAITING_PAYMENT, jobEvent.CANCEL_JOB, Map.of("actorId", client.getId())));
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PaymentRequestStatus.class, names = {"PENDING", "FAILED", "EXPIRED", "CANCELLED"})
+    void cancel_awaitingPayment_isAllowed_whilePaymentHasNotArrived(PaymentRequestStatus payment) {
+        Milestones first = givenMilestone(MilestoneStatus.AWAITING_PAYMENT);
+        paymentByMilestone.put(first.getId(), payment);
+
+        assertAllowed(send(jobStatus.AWAITING_PAYMENT, jobEvent.CANCEL_JOB, Map.of("actorId", client.getId())));
+    }
+
+    @Test
+    void cancel_isBlocked_whenAMilestoneIsAlreadyUnderway() {
+        givenMilestone(MilestoneStatus.IN_PROGRESS);
+
+        assertBlocked(send(jobStatus.AWAITING_PAYMENT, jobEvent.CANCEL_JOB, Map.of("actorId", client.getId())));
+    }
+
+    /** From IN_PROGRESS onward there is no CANCEL_JOB transition: escrow goes through a dispute. */
+    @ParameterizedTest
+    @EnumSource(value = jobStatus.class, names = {"IN_PROGRESS", "SUBMITTED", "APPROVED", "PAID_OUT", "DISPUTED", "CANCELLED"})
+    void cancel_isNotPossible_onceWorkHasStarted(jobStatus from) {
+        assertBlocked(send(from, jobEvent.CANCEL_JOB, Map.of("actorId", client.getId())));
     }
 
     // ACCEPT_OFFER (PENDING_ACCEPTANCE -> AWAITING_PAYMENT)
@@ -235,7 +320,13 @@ class JobGuardsTest {
 
     // helpers
 
-    private void givenMilestone(MilestoneStatus status) {
+    private static Users user(UserRole.role role) {
+        Users u = Users.builder().email(role + "-" + UUID.randomUUID() + "@example.com").userRole(role).build();
+        u.setId(UUID.randomUUID());
+        return u;
+    }
+
+    private Milestones givenMilestone(MilestoneStatus status) {
         Milestones m = Milestones.builder()
                 .job(job)
                 .title("Milestone " + (milestones.size() + 1))
@@ -245,6 +336,7 @@ class JobGuardsTest {
                 .build();
         m.setId(UUID.randomUUID());
         milestones.add(m);
+        return m;
     }
 
     private Outcome send(jobStatus from, jobEvent event, Map<String, Object> headers) {
