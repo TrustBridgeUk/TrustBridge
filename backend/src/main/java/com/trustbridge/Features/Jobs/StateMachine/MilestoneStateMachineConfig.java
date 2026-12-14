@@ -34,6 +34,7 @@ import java.time.OffsetDateTime;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.UUID;
 import java.util.function.Supplier;
 import java.util.logging.Logger;
@@ -103,13 +104,7 @@ public class MilestoneStateMachineConfig extends EnumStateMachineConfigurerAdapt
     public void configure(StateMachineTransitionConfigurer<MilestoneStatus, milestoneEvent> transitions) throws Exception {
         // UN-GUARDED STATE TRANSITIONS
         transitions
-                //Locked -> Awaiting Payment (Unlock)
-                .withExternal()
-                .source(MilestoneStatus.LOCKED).target(MilestoneStatus.AWAITING_PAYMENT)
-                .event(milestoneEvent.UNLOCK)
-                .action(generatePaymentRequestAction())
                 //In Progress -> Submitted (Submitted Work)
-                .and()
                 .withExternal()
                 .source(MilestoneStatus.IN_PROGRESS).target(MilestoneStatus.SUBMITTED)
                 .event(milestoneEvent.SUBMITTED_WORK)
@@ -133,7 +128,14 @@ public class MilestoneStateMachineConfig extends EnumStateMachineConfigurerAdapt
 
         // GUARDED STATE TRANSITIONS
         transitions
+                //Locked -> Awaiting Payment (Unlock), only once every earlier milestone is finished
+                .withExternal()
+                .source(MilestoneStatus.LOCKED).target(MilestoneStatus.AWAITING_PAYMENT)
+                .event(milestoneEvent.UNLOCK)
+                .guard(isPreviousMilestoneApprovedGuard())
+                .action(generatePaymentRequestAction())
                 //Awaiting Payment -> In Progress (Funds Deposited)
+                .and()
                 .withExternal()
                 .source(MilestoneStatus.AWAITING_PAYMENT).target(MilestoneStatus.IN_PROGRESS)
                 .event(milestoneEvent.FUNDS_DEPOSITED)
@@ -203,8 +205,11 @@ public class MilestoneStateMachineConfig extends EnumStateMachineConfigurerAdapt
     }
 
     /**
-     * Not wired to a transition yet. Checks the previous milestone (sequenceOrder - 1) in the
-     * database is PAID_OUT. The first milestone has no previous one, so it passes.
+     * UNLOCK (LOCKED -> AWAITING_PAYMENT).
+     * Passes only when every milestone on the same job with a lower sequenceOrder is finished
+     * in the database: PAID_OUT, or CANCELLED so a cancelled milestone does not freeze the job.
+     * Looks at all earlier milestones rather than exactly sequenceOrder - 1, so gaps in the
+     * numbering (1, 2, 5) cannot block a job. The first milestone has none earlier, so it passes.
      */
     @Bean
     public Guard<MilestoneStatus, milestoneEvent> isPreviousMilestoneApprovedGuard() {
@@ -213,16 +218,18 @@ public class MilestoneStateMachineConfig extends EnumStateMachineConfigurerAdapt
             if (milestoneId == null) return false;
 
             Milestones milestone = milestoneRepository.findById(milestoneId).orElse(null);
-            if (milestone == null || milestone.getSequenceOrder() == null) return false;
-            if (milestone.getSequenceOrder() <= 1) return true;
+            if (milestone == null || milestone.getSequenceOrder() == null || milestone.getJob() == null) return false;
 
+            int order = milestone.getSequenceOrder();
             return milestoneRepository.findAllByJobId(milestone.getJob().getId()).stream()
-                    .filter(m -> m.getSequenceOrder() != null && m.getSequenceOrder() == milestone.getSequenceOrder() - 1)
-                    .findFirst()
-                    .map(previous -> previous.getStatus() == MilestoneStatus.PAID_OUT)
-                    .orElse(false);
+                    .filter(m -> !m.getId().equals(milestoneId))
+                    .filter(m -> m.getSequenceOrder() == null || m.getSequenceOrder() < order)
+                    .allMatch(m -> FINISHED_STATES.contains(m.getStatus()));
         });
     }
+
+    private static final Set<MilestoneStatus> FINISHED_STATES =
+            EnumSet.of(MilestoneStatus.PAID_OUT, MilestoneStatus.CANCELLED);
 
     /**
      * RAISE_DISPUTE (SUBMITTED -> DISPUTED_NEGOTIATION).

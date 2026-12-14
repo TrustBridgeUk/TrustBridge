@@ -42,6 +42,8 @@ import java.time.Clock;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -88,10 +90,11 @@ class MilestoneMoneyGuardsTest {
     private MilestoneStateService stateService;
     private Users admin;
     private Dispute dispute;
+    private final List<Milestones> siblings = new ArrayList<>();
 
     @BeforeEach
     @SuppressWarnings("unchecked")
-    void setUp() {
+    void setUp() throws Exception {
         client = user(UserRole.role.CLIENT);
         freelancer = user(UserRole.role.FREELANCER);
         stranger = user(UserRole.role.CLIENT);
@@ -122,6 +125,13 @@ class MilestoneMoneyGuardsTest {
 
         MilestoneRepository milestoneRepository = mock(MilestoneRepository.class);
         when(milestoneRepository.findById(milestone.getId())).thenAnswer(inv -> Optional.of(milestone));
+        // The job's milestones: this one plus whatever siblings a test adds.
+        siblings.clear();
+        when(milestoneRepository.findAllByJobId(job.getId())).thenAnswer(inv -> {
+            List<Milestones> all = new ArrayList<>(siblings);
+            all.add(milestone);
+            return all;
+        });
 
         // The payment request is stubbed through BOTH lookups so the test does not care which
         // one a guard uses. Both answer from the same live object, so they never disagree.
@@ -152,7 +162,10 @@ class MilestoneMoneyGuardsTest {
         context.registerBean(PaymentRequestRepository.class, () -> paymentRequestRepository);
         context.registerBean(UserRepository.class, () -> userRepository);
         context.registerBean(MilestoneSubmissionRepository.class, () -> submissionRepository);
-        context.registerBean(PaymentRequestService.class, () -> mock(PaymentRequestService.class));
+        // UNLOCK's action creates a payment request; hand back a real object so the action succeeds.
+        PaymentRequestService paymentRequestService = mock(PaymentRequestService.class);
+        when(paymentRequestService.createPaymentRequest(any(Milestones.class))).thenReturn(paymentRequest);
+        context.registerBean(PaymentRequestService.class, () -> paymentRequestService);
         context.registerBean(EmailSenderService.class, () -> mock(EmailSenderService.class));
         context.registerBean(MilestoneEmailListener.class, () -> mock(MilestoneEmailListener.class));
         context.registerBean(PaymentGateway.class, () -> mock(PaymentGateway.class));
@@ -308,6 +321,82 @@ class MilestoneMoneyGuardsTest {
     }
 
     // ------------------------------------------------------------------
+    // UNLOCK  (LOCKED -> AWAITING_PAYMENT): every earlier milestone must be finished
+    // ------------------------------------------------------------------
+
+    @Test
+    void unlock_firstMilestone_isAllowed() {
+        milestone.setSequenceOrder(1);
+        givenSibling(2, MilestoneStatus.LOCKED);
+
+        assertAllowed(unlock());
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = MilestoneStatus.class, mode = EnumSource.Mode.EXCLUDE, names = {"PAID_OUT", "CANCELLED"})
+    void unlock_isBlocked_whilePreviousMilestoneIsNotFinished(MilestoneStatus previous) {
+        milestone.setSequenceOrder(2);
+        givenSibling(1, previous);
+
+        assertBlocked(unlock());
+    }
+
+    @Test
+    void unlock_isAllowed_oncePreviousMilestoneIsPaidOut() {
+        milestone.setSequenceOrder(2);
+        givenSibling(1, MilestoneStatus.PAID_OUT);
+
+        assertAllowed(unlock());
+    }
+
+    @Test
+    void unlock_isAllowed_whenPreviousMilestoneWasCancelled() {
+        milestone.setSequenceOrder(2);
+        givenSibling(1, MilestoneStatus.CANCELLED);
+
+        assertAllowed(unlock());
+    }
+
+    @Test
+    void unlock_isBlocked_whenAnyEarlierMilestoneIsUnfinished_notJustTheOneBefore() {
+        milestone.setSequenceOrder(3);
+        givenSibling(1, MilestoneStatus.IN_PROGRESS);
+        givenSibling(2, MilestoneStatus.PAID_OUT);
+
+        assertBlocked(unlock());
+    }
+
+    @Test
+    void unlock_gapInNumbering_doesNotBlockTheJob() {
+        milestone.setSequenceOrder(5);
+        givenSibling(1, MilestoneStatus.PAID_OUT);
+        givenSibling(2, MilestoneStatus.PAID_OUT);
+
+        assertAllowed(unlock());
+    }
+
+    @Test
+    void unlock_laterMilestonesDoNotMatter() {
+        milestone.setSequenceOrder(2);
+        givenSibling(1, MilestoneStatus.PAID_OUT);
+        givenSibling(3, MilestoneStatus.LOCKED);
+
+        assertAllowed(unlock());
+    }
+
+    @Test
+    void service_milestoneActivated_throws_whenAnEarlierMilestoneIsUnfinished() {
+        milestone.setSequenceOrder(2);
+        milestone.setStatus(MilestoneStatus.LOCKED);
+        givenSibling(1, MilestoneStatus.AWAITING_PAYMENT);
+
+        assertThatThrownBy(() -> stateService.milestoneActivated(milestone.getId()))
+                .isInstanceOf(IllegalStateException.class);
+
+        assertThat(milestone.getStatus()).isEqualTo(MilestoneStatus.LOCKED);
+    }
+
+    // ------------------------------------------------------------------
     // RAISE_DISPUTE  (SUBMITTED -> DISPUTED_NEGOTIATION)
     // ------------------------------------------------------------------
 
@@ -450,6 +539,22 @@ class MilestoneMoneyGuardsTest {
 
     private Outcome release(Map<String, Object> headers) {
         return send(MilestoneStatus.APPROVED, milestoneEvent.RELEASE_FUNDS, headers);
+    }
+
+    private Outcome unlock() {
+        return send(MilestoneStatus.LOCKED, milestoneEvent.UNLOCK, Map.of());
+    }
+
+    private void givenSibling(int sequenceOrder, MilestoneStatus status) {
+        Milestones sibling = Milestones.builder()
+                .job(milestone.getJob())
+                .title("Milestone " + sequenceOrder)
+                .amount(new BigDecimal("500.00"))
+                .sequenceOrder(sequenceOrder)
+                .status(status)
+                .build();
+        sibling.setId(UUID.randomUUID());
+        siblings.add(sibling);
     }
 
     private void givenDispute(DisputeState state, OffsetDateTime openedAt) {
